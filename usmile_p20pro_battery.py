@@ -44,6 +44,8 @@ import asyncio
 import ctypes
 import os
 import sys
+import time
+from datetime import datetime
 
 DEFAULT_NAME_PREFIX = "P20P"
 DATA_CHAR = "00002aca-0000-1000-8000-00805f9b34fb"
@@ -51,6 +53,8 @@ DATA_CHAR = "00002aca-0000-1000-8000-00805f9b34fb"
 MESSAGES = {
     "en": {
         "missing_bleak": "bleak is required: pip install bleak",
+        "start": "Start",
+        "finished": "Finished in {seconds:.1f}s",
         "scanning": "Scanning for devices starting with {prefix}...",
         "found": "Found: {name} ({address})",
         "connected": "Connected: {address}",
@@ -73,6 +77,8 @@ MESSAGES = {
     },
     "zh": {
         "missing_bleak": "需要 bleak：pip install bleak",
+        "start": "开始",
+        "finished": "结束，用时 {seconds:.1f}s",
         "scanning": "正在扫描名称以 {prefix} 开头的设备...",
         "found": "发现设备: {name} ({address})",
         "connected": "已连接: {address}",
@@ -306,18 +312,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def timestamp() -> str:
+    """Local timestamp / 本地时间戳。"""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    started = time.monotonic()
+    print(f"[{timestamp()}] {tr('start')}", flush=True)
     try:
         battery = asyncio.run(run(args))
     except (TimeoutError, LookupError, RuntimeError) as exc:
         print(f"{tr('error')}: {exc}", file=sys.stderr)
+        print(
+            f"[{timestamp()}] {tr('finished', seconds=time.monotonic() - started)}",
+            file=sys.stderr,
+        )
         return 1
     except Exception as exc:  # BLE stack / OS level failures / 系统蓝牙异常
         print(f"{tr('error')}: {exc}", file=sys.stderr)
         print(tr("hint"), file=sys.stderr)
+        print(
+            f"[{timestamp()}] {tr('finished', seconds=time.monotonic() - started)}",
+            file=sys.stderr,
+        )
         return 1
     print(tr("battery", battery=battery))
+    print(f"[{timestamp()}] {tr('finished', seconds=time.monotonic() - started)}")
     return 0
 
 
