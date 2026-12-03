@@ -42,6 +42,7 @@ P20 Pro 的 BLE 名称形如 ``P20P-XXXX``，因此默认扫描前缀为 ``P20P`
 import argparse
 import asyncio
 import ctypes
+import gc
 import os
 import sys
 import time
@@ -49,12 +50,16 @@ from datetime import datetime
 
 DEFAULT_NAME_PREFIX = "P20P"
 DATA_CHAR = "00002aca-0000-1000-8000-00805f9b34fb"
+MAX_ATTEMPTS = 3
+RETRY_DELAY = 1.5
+CONNECT_SETTLE = 2.0
 
 MESSAGES = {
     "en": {
         "missing_bleak": "bleak is required: pip install bleak",
         "start": "Start",
         "finished": "Finished in {seconds:.1f}s",
+        "retrying": "Retrying ({attempt}/{total}) after error: {error}",
         "scanning": "Scanning for devices starting with {prefix}...",
         "found": "Found: {name} ({address})",
         "connected": "Connected: {address}",
@@ -79,6 +84,7 @@ MESSAGES = {
         "missing_bleak": "需要 bleak：pip install bleak",
         "start": "开始",
         "finished": "结束，用时 {seconds:.1f}s",
+        "retrying": "重试（{attempt}/{total}），错误: {error}",
         "scanning": "正在扫描名称以 {prefix} 开头的设备...",
         "found": "发现设备: {name} ({address})",
         "connected": "已连接: {address}",
@@ -244,6 +250,9 @@ async def read_battery(address: str, reply_timeout: float) -> int:
 
     async with BleakClient(address, timeout=20) as client:
         print(tr("connected", address=address), flush=True)
+        # 连接后稍等再订阅，Windows/固件需要时间准备好 GATT 操作，否则偶发 Operation aborted
+        # Wait briefly before subscribing; Windows/firmware may abort GATT ops if too early.
+        await asyncio.sleep(CONNECT_SETTLE)
         await client.start_notify(DATA_CHAR, on_notify)
         await asyncio.sleep(0.5)
         print(tr("reading"), flush=True)
@@ -279,14 +288,33 @@ async def resolve_address(args: argparse.Namespace) -> str:
         raise LookupError(tr("err_no_device", prefix=args.name_prefix))
     device = matches[0]
     print(tr("found", name=device.name or device.address, address=device.address), flush=True)
-    return device.address
+    address = device.address
+    # 释放扫描对象，避免 WinRT 在后续 GATT 操作期间回收导致 Operation aborted
+    # Release scan objects so WinRT does not finalize them during GATT operations.
+    del matches, device, discovered
+    gc.collect()
+    await asyncio.sleep(0.5)
+    return address
 
 
 async def run(args: argparse.Namespace) -> int:
     # 扫描与连接必须在同一个事件循环内，否则 WinRT 会报 Operation aborted
     # Scanning and connecting must share one event loop, otherwise WinRT aborts.
     address = await resolve_address(args)
-    return await read_battery(address, args.reply_timeout)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            return await read_battery(address, args.reply_timeout)
+        except (TimeoutError, RuntimeError):
+            raise
+        except Exception as exc:  # WinRT/BLE 栈瞬时错误，重试 / transient stack error
+            if attempt == MAX_ATTEMPTS:
+                raise
+            print(
+                tr("retrying", attempt=attempt, total=MAX_ATTEMPTS, error=exc),
+                flush=True,
+            )
+            await asyncio.sleep(RETRY_DELAY)
+    raise RuntimeError("unreachable")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
